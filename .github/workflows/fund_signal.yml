@@ -1,0 +1,43 @@
+name: Gold Run Bot Signal
+
+on:
+  workflow_dispatch:
+    inputs:
+      pair:
+        description: "Pair"
+        required: false
+        default: "XAUUSD"
+      timeframe:
+        description: "Timeframe"
+        required: false
+        default: "M5"
+  schedule:
+    - cron: "*/5 * * * *"
+
+concurrency:
+  group: gold-run-bot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run-signal:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyYAML
+        run: python -m pip install --upgrade pip && pip install PyYAML
+
+      - name: Run update_signal.py
+        env:
+          PYTHONPATH: .
+          PAIR: ${{ inputs.pair || 'XAUUSD' }}
+          TIMEFRAME: ${{ inputs.timeframe || 'M5' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.FUND_BOT_TOKEN }}
+          TELEGRAM_CHAT_IDS: ${{ secrets.FUND_CHAT_IDS }}
+        run: python bot/update_signal.py
