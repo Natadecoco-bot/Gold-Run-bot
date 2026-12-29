@@ -1,0 +1,41 @@
+# Aurum AI Forex Hedge Fund - Configuration
+fund_name: "aurum_fx_fund"
+telegram_bot: "@xau_scalp_alert_bot"
+mode: "paper"  # NEVER change to "live" until 30 days of clean paper trading + manual "go live"
+
+markets:
+  pairs:
+    - "XAUUSD"
+    - "BTCUSD"
+  timeframes:
+    primary: "M5"
+    context: ["M1", "M15", "H1", "H4"]
+  techniques: ["snr_sd", "liquidity", "order_block", "rsi", "atr"]
+
+broker:
+  type: "ECN/Raw"
+  demo_mode: true
+  max_spread_pips:
+    XAUUSD: 3.5
+    BTCUSD: 25.0
+  max_slippage_pips: 1.5
+  commission_per_lot_usd: 7.0
+
+risk_management:
+  account_equity_usd: 1000.0
+  risk_per_trade_pct: 1.0
+  max_daily_loss_pct: 3.0
+  max_drawdown_pct: 15.0
+  default_stop_loss_pips: 40
+  require_hard_sl: true
+  min_free_margin_level_pct: 200.0
+
+exclusions:
+  avoid_high_impact_news_minutes: 15
+  avoid_weekend_gaps: true
+  never_trade_exotics: true
+
+schedule:
+  night_shift_review_wib: "02:00"
+  daily_report_wib: "08:00"
+  timezone: "Asia/Jakarta"
