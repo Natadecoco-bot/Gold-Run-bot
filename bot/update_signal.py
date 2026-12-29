@@ -1,17 +1,26 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
-from urllib import request, parse
+from urllib import parse, request
 
-# Pastikan root folder aurum_forex_fund ada di sys.path
+# Pastikan root folder aurum_forex_fund / Gold-Run-bot ada di sys.path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from bot.market_data import fetch_xauusd_snapshot
 from bot.regime_detector import RegimeDetector
 from bot.risk_guard import EmergencyBrake, TradeRequest
-from strategies import calm, ranging, nervous, free_fall
+from bot.signal_state import (
+    STOP_LOSS_PIPS,
+    compute_sl_tp,
+    evaluate_signal,
+    load_state,
+    save_state,
+)
+from strategies import calm, free_fall, nervous, ranging
 
 STRATEGY_MAP = {
     "calm": calm,
@@ -27,7 +36,7 @@ DEFAULT_CONFIG = {
         "risk_per_trade_pct": 1.0,
         "max_daily_loss_pct": 3.0,
         "max_drawdown_pct": 15.0,
-        "default_stop_loss_pips": 40,
+        "default_stop_loss_pips": 50,
         "min_free_margin_level_pct": 200.0,
     },
 }
@@ -39,6 +48,7 @@ def load_config() -> dict:
     if cfg_path.exists():
         try:
             import yaml  # type: ignore
+
             with open(cfg_path, "r", encoding="utf-8") as f:
                 data = yaml.safe_load(f)
                 if isinstance(data, dict):
@@ -70,20 +80,135 @@ def send_telegram_alert(text: str, chat_ids: list[str], token: str) -> None:
             print(f"[ERR] Failed to send Telegram alert to {chat_id.strip()}: {exc}")
 
 
-def build_signal_message(pair: str, timeframe: str, regime: str, signal: dict | None, brake_status: str) -> str:
+def derive_bar_from_candles(candles: list[dict], pair: str, fallback_bar: dict) -> dict:
+    """Hitung ATR/avg_atr/trend_strength sederhana dari OHLC jika tersedia."""
+    if not candles or len(candles) < 10:
+        return fallback_bar
+
+    pip_size = 0.10 if pair.upper() == "XAUUSD" else 0.01
+    ranges = []
+    for c in candles[-20:]:
+        tr = max(
+            float(c["high"]) - float(c["low"]),
+            abs(float(c["high"]) - float(c["close"])),
+            abs(float(c["low"]) - float(c["close"])),
+        )
+        ranges.append(tr / pip_size)
+
+    atr_pips = sum(ranges[-5:]) / max(1, len(ranges[-5:]))
+    avg_atr_pips = sum(ranges) / max(1, len(ranges))
+    first_close = float(candles[-10]["close"])
+    last_close = float(candles[-1]["close"])
+    trend_strength = min(1.0, abs(last_close - first_close) / max(0.5, avg_atr_pips * pip_size * 3.0))
+    trend_bias = "bullish" if last_close >= first_close else "bearish"
+
+    last_candle = candles[-1]
+    body = abs(float(last_candle["close"]) - float(last_candle["open"]))
+    upper_wick = float(last_candle["high"]) - max(float(last_candle["open"]), float(last_candle["close"]))
+    lower_wick = min(float(last_candle["open"]), float(last_candle["close"])) - float(last_candle["low"])
+    has_reject = (upper_wick > body * 1.5) or (lower_wick > body * 1.5)
+
+    bar = dict(fallback_bar)
+    bar["atr"] = round(atr_pips * 0.1, 3)
+    bar["avg_atr"] = round(avg_atr_pips * 0.1, 3)
+    bar["trend_strength"] = round(trend_strength, 3)
+    bar["trend_bias"] = trend_bias
+    bar["at_snr_sd_edge"] = has_reject or bar["at_snr_sd_edge"]
+    return bar
+
+
+def build_limit_candidate(
+    pair: str,
+    timeframe: str,
+    regime: str,
+    signal: dict | None,
+    bar: dict,
+    current_price: float,
+) -> dict | None:
     if signal is None:
+        return None
+
+    action = str(signal.get("action", "")).upper()
+    if "BUY" in action:
+        direction = "BUY"
+        order_type = "BUY_LIMIT"
+        entry = round(current_price - 1.5, 2)  # zona pullback limit di bawah harga saat ini
+        trigger = "order_block" if bar.get("order_block_confirmed") else ("reject" if bar.get("at_snr_sd_edge") else "scalp")
+        reason = "Pullback ke zona BUY LIMIT (OB/support aktif)"
+    elif "SELL" in action:
+        direction = "SELL"
+        order_type = "SELL_LIMIT"
+        entry = round(current_price + 1.5, 2)  # zona pullback limit di atas harga saat ini
+        trigger = "order_block" if bar.get("order_block_confirmed") else ("reject" if bar.get("at_snr_sd_edge") else "scalp")
+        reason = "Pullback ke zona SELL LIMIT (OB/resistance aktif)"
+    else:
+        return None
+
+    if bar.get("trend_bias") and (
+        (direction == "BUY" and bar["trend_bias"] == "bearish")
+        or (direction == "SELL" and bar["trend_bias"] == "bullish")
+    ):
+        trigger = "trend_flip"
+        reason = f"Potensi perubahan arah tren ({bar['trend_bias']})"
+
+    sl, tp = compute_sl_tp(order_type, entry, rr=2.0)
+    return {
+        "pair": pair,
+        "timeframe": timeframe,
+        "order_type": order_type,
+        "direction": direction,
+        "regime": regime,
+        "trigger": trigger,
+        "entry": entry,
+        "sl": sl,
+        "tp": tp,
+        "reason": reason,
+        "risk_pct": signal.get("risk_pct", 1.0),
+        "trailing_stop": signal.get("trailing_stop", True),
+    }
+
+
+def build_signal_message(
+    pair: str,
+    timeframe: str,
+    regime: str,
+    candidate: dict | None,
+    brake_status: str,
+    action: str = "SKIP",
+    reason: str = "NO_SIGNAL",
+    current_price: float | None = None,
+) -> str:
+    price_line = f"Harga saat ini: <code>{current_price:.2f}</code>\n" if current_price else ""
+
+    if action == "SEND_UPDATE":
+        entry_txt = f" @ <code>{candidate['entry']}</code>" if candidate else ""
+        order_txt = candidate["order_type"] if candidate else "PENDING"
         return (
-            f"<b>AURUM SIGNAL [{pair} | {timeframe}]</b>\n"
-            f"Regime: <code>{regime}</code>\n"
-            f"Status: <b>NO TRADE</b> (menunggu setup valid)\n"
+            f"🔄 <b>UPDATE SINYAL [{pair} | {timeframe}]</b>\n"
+            f"Status/Alasan: <code>{reason}</code>\n"
+            f"{price_line}"
+            f"Order: <b>{order_txt}</b>{entry_txt}\n"
             f"Brake: <code>{brake_status}</code>"
         )
+
+    if action != "SEND_NEW" or candidate is None:
+        return (
+            f"<b>GOLD RUN SIGNAL [{pair} | {timeframe}]</b>\n"
+            f"Regime: <code>{regime}</code>\n"
+            f"{price_line}"
+            f"Status: <b>NO TRADE</b> (<code>{reason}</code>)\n"
+            f"Brake: <code>{brake_status}</code>"
+        )
+
     return (
-        f"<b>AURUM SIGNAL [{pair} | {timeframe}]</b>\n"
-        f"Regime: <code>{regime}</code>\n"
-        f"Action: <b>{signal['action']}</b>\n"
-        f"SL: <code>{signal['sl_pips']} pips</code> | Risk: <code>{signal['risk_pct']}%</code>\n"
-        f"Trailing Stop: <code>{signal['trailing_stop']}</code>\n"
+        f"📌 <b>{candidate['order_type']} [{pair} | {timeframe}]</b>\n"
+        f"Regime: <code>{regime}</code> | Trigger: <code>{candidate['trigger']}</code>\n"
+        f"{price_line}"
+        f"• Entry: <code>{candidate['entry']}</code>\n"
+        f"• SL ({int(STOP_LOSS_PIPS)} pips): <code>{candidate['sl']}</code>\n"
+        f"• TP: <code>{candidate['tp']}</code>\n"
+        f"• Risk: <code>{candidate['risk_pct']}%</code> | Trailing: <code>{candidate['trailing_stop']}</code>\n"
+        f"• Alasan: {candidate['reason']}\n"
         f"Brake: <code>{brake_status}</code>"
     )
 
@@ -93,16 +218,20 @@ def main() -> None:
     detector = RegimeDetector(confirm_bars=3)
     brake = EmergencyBrake(config)
 
-    # Contoh input market bar (ganti dengan data feed asli dari broker/API Anda)
-    pair = os.getenv("PAIR", "XAUUSD")
-    timeframe = os.getenv("TIMEFRAME", "M5")
+    pair = os.getenv("PAIR", "XAUUSD").strip().upper()
+    timeframe = os.getenv("TIMEFRAME", "M5").strip().upper()
+    news_impact = os.getenv("NEWS_IMPACT", "NONE").strip().upper()
+    now_ts = int(time.time())
 
-    bar = {
+    prev_state = load_state()
+    snap = fetch_xauusd_snapshot(pair=pair, timeframe=timeframe, state_fallback=prev_state)
+
+    fallback_bar = {
         "atr": float(os.getenv("ATR", "1.2")),
         "avg_atr": float(os.getenv("AVG_ATR", "1.1")),
         "trend_strength": float(os.getenv("TREND_STRENGTH", "0.65")),
         "spread_pips": float(os.getenv("SPREAD_PIPS", "1.8")),
-        "data_is_fresh": os.getenv("DATA_IS_FRESH", "true").lower() == "true",
+        "data_is_fresh": bool(snap.get("ok")) or (os.getenv("DATA_IS_FRESH", "true").lower() == "true"),
         "trend_bias": os.getenv("TREND_BIAS", "bullish"),
         "liquidity_confirmed": os.getenv("LIQUIDITY_CONFIRMED", "true").lower() == "true",
         "at_snr_sd_edge": os.getenv("AT_SNR_SD_EDGE", "false").lower() == "true",
@@ -111,7 +240,16 @@ def main() -> None:
         "order_block_confirmed": os.getenv("ORDER_BLOCK_CONFIRMED", "true").lower() == "true",
     }
 
+    current_price = float(os.getenv("ENTRY_PRICE", "0.0"))
+    candles = []
+    if snap.get("ok"):
+        feed = snap["data"]
+        current_price = float(feed["price"])
+        candles = feed.get("candles") or []
+
+    bar = derive_bar_from_candles(candles, pair, fallback_bar)
     max_spread = config["broker"]["max_spread_pips"].get(pair, 5.0)
+
     regime = detector.classify_bar(
         atr=bar["atr"],
         avg_atr=bar["avg_atr"],
@@ -131,28 +269,58 @@ def main() -> None:
     brake_ok = True
     brake_reason = "NO_SIGNAL"
 
-    if signal is not None:
-        req = TradeRequest(
-            pair=pair,
-            direction=signal["action"],
-            entry=float(os.getenv("ENTRY_PRICE", "0.0")),
-            stop_loss=float(signal["sl_pips"]),
-            lot_size=float(os.getenv("LOT_SIZE", "0.01")),
-            spread_pips=bar["spread_pips"],
-            data_is_fresh=bar["data_is_fresh"],
-        )
-        brake_ok, brake_reason = brake.check_order(
-            req=req,
-            equity=equity,
-            peak_equity=peak_equity,
-            daily_pnl=daily_pnl,
-            free_margin_pct=free_margin_pct,
-        )
+    candidate = None
+    if signal is not None and current_price > 0:
+        candidate = build_limit_candidate(pair, timeframe, regime, signal, bar, current_price)
+        if candidate is not None:
+            req = TradeRequest(
+                pair=pair,
+                direction=candidate["direction"],
+                entry=candidate["entry"],
+                stop_loss=STOP_LOSS_PIPS,
+                lot_size=float(os.getenv("LOT_SIZE", "0.01")),
+                spread_pips=bar["spread_pips"],
+                data_is_fresh=bar["data_is_fresh"],
+            )
+            brake_ok, brake_reason = brake.check_order(
+                req=req,
+                equity=equity,
+                peak_equity=peak_equity,
+                daily_pnl=daily_pnl,
+                free_margin_pct=free_margin_pct,
+            )
 
-    final_signal = signal if brake_ok else None
-    msg = build_signal_message(pair, timeframe, regime, final_signal, brake_reason)
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_ids = [c for c in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
 
-    # Simpan snapshot sinyal terakhir ke JSON (berguna untuk GitHub Actions / repo)
+    action = "SKIP"
+    reason = snap.get("error", "NO_SIGNAL") if not snap.get("ok") else "NO_SIGNAL"
+
+    if not brake_ok:
+        reason = f"BRAKE_BLOCKED_{brake_reason}"
+    elif candidate is not None and current_price > 0:
+        action, reason = evaluate_signal(
+            signal=candidate,
+            now_ts=now_ts,
+            current_price=current_price,
+            news_impact=news_impact,
+            cooldown_sec=900,
+        )
+    elif prev_state and prev_state.get("status") == "PENDING" and news_impact == "MAJOR":
+        candidate = prev_state
+        action, reason = "SEND_UPDATE", "CANCELLED_MAJOR_NEWS"
+
+    msg = build_signal_message(
+        pair=pair,
+        timeframe=timeframe,
+        regime=regime,
+        candidate=candidate if brake_ok else None,
+        brake_status=brake_reason,
+        action=action,
+        reason=reason,
+        current_price=current_price if current_price > 0 else None,
+    )
+
     out_path = ROOT_DIR / "last_signal.json"
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(
@@ -160,17 +328,35 @@ def main() -> None:
                 "pair": pair,
                 "timeframe": timeframe,
                 "regime": regime,
+                "price": current_price,
+                "market_ok": bool(snap.get("ok")),
                 "brake_ok": brake_ok,
                 "brake_reason": brake_reason,
-                "signal": final_signal,
+                "action": action,
+                "reason": reason,
+                "signal": candidate if brake_ok else None,
             },
             f,
             indent=2,
         )
 
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "")
-    chat_ids = [c for c in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
-    send_telegram_alert(msg, chat_ids, token)
+    if action in {"SEND_NEW", "SEND_UPDATE"}:
+        send_telegram_alert(msg, chat_ids, token)
+        if candidate is not None:
+            new_status = "PENDING"
+            if action == "SEND_UPDATE":
+                if "TRIGGERED" in reason:
+                    new_status = "TRIGGERED"
+                elif "CANCELLED" in reason:
+                    new_status = "CANCELLED"
+            save_state({
+                **candidate,
+                "status": new_status,
+                "news_flag": news_impact,
+                "ts": now_ts,
+            })
+    else:
+        print(f"[SKIP] action={action} reason={reason} price={current_price}")
 
 
 if __name__ == "__main__":
