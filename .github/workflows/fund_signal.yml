@@ -11,6 +11,10 @@ on:
         description: "Timeframe"
         required: false
         default: "M5"
+      news_impact:
+        description: "News impact (NONE | MINOR | MAJOR)"
+        required: false
+        default: "NONE"
   schedule:
     - cron: "*/5 * * * *"
 
@@ -30,7 +34,15 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install PyYAML
+      - name: Cache signal state
+        uses: actions/cache@v4
+        with:
+          path: state/last_signal.json
+          key: gold-run-signal-state-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            gold-run-signal-state-${{ runner.os }}-
+
+      - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install PyYAML
 
       - name: Run update_signal.py
@@ -38,6 +50,7 @@ jobs:
           PYTHONPATH: .
           PAIR: ${{ inputs.pair || 'XAUUSD' }}
           TIMEFRAME: ${{ inputs.timeframe || 'M5' }}
+          NEWS_IMPACT: ${{ inputs.news_impact || 'NONE' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.FUND_BOT_TOKEN }}
           TELEGRAM_CHAT_IDS: ${{ secrets.FUND_CHAT_IDS }}
         run: python bot/update_signal.py
