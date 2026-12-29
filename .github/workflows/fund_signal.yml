@@ -51,6 +51,10 @@ jobs:
           PAIR: ${{ inputs.pair || 'XAUUSD' }}
           TIMEFRAME: ${{ inputs.timeframe || 'M5' }}
           NEWS_IMPACT: ${{ inputs.news_impact || 'NONE' }}
+          TRADE_MODE: scalp
+          SCALP_OFFSET: "0.8"
+          SCALP_RR: "1.2"
+          COOLDOWN_SEC: "600"
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           XAUUSD_FEED_URL: ${{ secrets.XAUUSD_FEED_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.FUND_BOT_TOKEN }}
