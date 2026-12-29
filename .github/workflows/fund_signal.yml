@@ -51,6 +51,8 @@ jobs:
           PAIR: ${{ inputs.pair || 'XAUUSD' }}
           TIMEFRAME: ${{ inputs.timeframe || 'M5' }}
           NEWS_IMPACT: ${{ inputs.news_impact || 'NONE' }}
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          XAUUSD_FEED_URL: ${{ secrets.XAUUSD_FEED_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.FUND_BOT_TOKEN }}
           TELEGRAM_CHAT_IDS: ${{ secrets.FUND_CHAT_IDS }}
         run: python bot/update_signal.py
