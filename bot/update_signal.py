@@ -124,23 +124,40 @@ def build_limit_candidate(
     signal: dict | None,
     bar: dict,
     current_price: float,
+    trade_mode: str = "normal",
 ) -> dict | None:
     if signal is None:
         return None
+
+    is_scalp = trade_mode == "scalp" or signal.get("mode") == "scalp"
+    pullback_offset = float(os.getenv("SCALP_OFFSET", "0.8")) if is_scalp else 1.5
+    rr = float(os.getenv("SCALP_RR", "1.2")) if is_scalp else 2.0
 
     action = str(signal.get("action", "")).upper()
     if "BUY" in action:
         direction = "BUY"
         order_type = "BUY_LIMIT"
-        entry = round(current_price - 1.5, 2)  # zona pullback limit di bawah harga saat ini
-        trigger = "order_block" if bar.get("order_block_confirmed") else ("reject" if bar.get("at_snr_sd_edge") else "scalp")
-        reason = "Pullback ke zona BUY LIMIT (OB/support aktif)"
+        entry = round(current_price - pullback_offset, 2)
+        trigger = "scalp_pullback" if is_scalp else (
+            "order_block" if bar.get("order_block_confirmed") else ("reject" if bar.get("at_snr_sd_edge") else "scalp")
+        )
+        reason = (
+            f"Scalp pullback ke zona BUY LIMIT (-{pullback_offset:.2f})"
+            if is_scalp
+            else "Pullback ke zona BUY LIMIT (OB/support aktif)"
+        )
     elif "SELL" in action:
         direction = "SELL"
         order_type = "SELL_LIMIT"
-        entry = round(current_price + 1.5, 2)  # zona pullback limit di atas harga saat ini
-        trigger = "order_block" if bar.get("order_block_confirmed") else ("reject" if bar.get("at_snr_sd_edge") else "scalp")
-        reason = "Pullback ke zona SELL LIMIT (OB/resistance aktif)"
+        entry = round(current_price + pullback_offset, 2)
+        trigger = "scalp_pullback" if is_scalp else (
+            "order_block" if bar.get("order_block_confirmed") else ("reject" if bar.get("at_snr_sd_edge") else "scalp")
+        )
+        reason = (
+            f"Scalp pullback ke zona SELL LIMIT (+{pullback_offset:.2f})"
+            if is_scalp
+            else "Pullback ke zona SELL LIMIT (OB/resistance aktif)"
+        )
     else:
         return None
 
@@ -151,19 +168,20 @@ def build_limit_candidate(
         trigger = "trend_flip"
         reason = f"Potensi perubahan arah tren ({bar['trend_bias']})"
 
-    sl, tp = compute_sl_tp(order_type, entry, rr=2.0)
+    sl, tp = compute_sl_tp(order_type, entry, rr=rr)
     return {
         "pair": pair,
         "timeframe": timeframe,
         "order_type": order_type,
         "direction": direction,
         "regime": regime,
+        "mode": "scalp" if is_scalp else "normal",
         "trigger": trigger,
         "entry": entry,
         "sl": sl,
         "tp": tp,
         "reason": reason,
-        "risk_pct": signal.get("risk_pct", 1.0),
+        "risk_pct": signal.get("risk_pct", 0.5 if is_scalp else 1.0),
         "trailing_stop": signal.get("trailing_stop", True),
     }
 
@@ -200,8 +218,9 @@ def build_signal_message(
             f"Brake: <code>{brake_status}</code>"
         )
 
+    mode_tag = " ⚡SCALP" if candidate.get("mode") == "scalp" else ""
     return (
-        f"📌 <b>{candidate['order_type']} [{pair} | {timeframe}]</b>\n"
+        f"📌 <b>{candidate['order_type']}{mode_tag} [{pair} | {timeframe}]</b>\n"
         f"Regime: <code>{regime}</code> | Trigger: <code>{candidate['trigger']}</code>\n"
         f"{price_line}"
         f"• Entry: <code>{candidate['entry']}</code>\n"
@@ -221,6 +240,7 @@ def main() -> None:
     pair = os.getenv("PAIR", "XAUUSD").strip().upper()
     timeframe = os.getenv("TIMEFRAME", "M5").strip().upper()
     news_impact = os.getenv("NEWS_IMPACT", "NONE").strip().upper()
+    trade_mode = os.getenv("TRADE_MODE", "scalp").strip().lower()
     now_ts = int(time.time())
 
     prev_state = load_state()
@@ -261,6 +281,15 @@ def main() -> None:
     strategy_mod = STRATEGY_MAP.get(regime, free_fall)
     signal = strategy_mod.generate_signal(bar, config)
 
+    # Fallback scalping hanya untuk regime aman (bukan free_fall)
+    if signal is None and trade_mode == "scalp" and regime in {"calm", "ranging"}:
+        try:
+            from strategies import scalp
+
+            signal = scalp.generate_signal(bar, config)
+        except Exception as exc:
+            print(f"[WARN] Scalp strategy fallback gagal: {exc}")
+
     equity = float(os.getenv("ACCOUNT_EQUITY", config["risk_management"]["account_equity_usd"]))
     peak_equity = float(os.getenv("PEAK_EQUITY", str(equity)))
     daily_pnl = float(os.getenv("DAILY_PNL", "0.0"))
@@ -271,7 +300,15 @@ def main() -> None:
 
     candidate = None
     if signal is not None and current_price > 0:
-        candidate = build_limit_candidate(pair, timeframe, regime, signal, bar, current_price)
+        candidate = build_limit_candidate(
+            pair,
+            timeframe,
+            regime,
+            signal,
+            bar,
+            current_price,
+            trade_mode=trade_mode,
+        )
         if candidate is not None:
             req = TradeRequest(
                 pair=pair,
@@ -299,12 +336,13 @@ def main() -> None:
     if not brake_ok:
         reason = f"BRAKE_BLOCKED_{brake_reason}"
     elif candidate is not None and current_price > 0:
+        cooldown_sec = int(os.getenv("COOLDOWN_SEC", "600" if trade_mode == "scalp" else "900"))
         action, reason = evaluate_signal(
             signal=candidate,
             now_ts=now_ts,
             current_price=current_price,
             news_impact=news_impact,
-            cooldown_sec=900,
+            cooldown_sec=cooldown_sec,
         )
     elif prev_state and prev_state.get("status") == "PENDING" and news_impact == "MAJOR":
         candidate = prev_state
@@ -328,6 +366,7 @@ def main() -> None:
                 "pair": pair,
                 "timeframe": timeframe,
                 "regime": regime,
+                "mode": trade_mode,
                 "price": current_price,
                 "market_ok": bool(snap.get("ok")),
                 "brake_ok": brake_ok,
