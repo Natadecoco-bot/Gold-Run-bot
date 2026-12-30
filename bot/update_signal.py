@@ -3,6 +3,7 @@ import os
 import sys
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib import parse, request
 
@@ -57,6 +58,160 @@ def load_config() -> dict:
         except Exception:
             pass
     return DEFAULT_CONFIG
+
+
+def load_agent_config() -> dict | None:
+    """Baca m5_9agent_config.json jika tersedia di ROOT_DIR atau folder skrip."""
+    candidates = [
+        ROOT_DIR / "m5_9agent_config.json",
+        Path(__file__).resolve().parent / "m5_9agent_config.json",
+    ]
+    for path in candidates:
+        if path.exists():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+            except Exception as exc:
+                print(f"[WARN] Gagal baca {path.name}: {exc}")
+    return None
+
+
+def _parse_hhmm_minutes(val: str) -> int:
+    parts = val.strip().split(":")
+    return int(parts[0]) * 60 + int(parts[1])
+
+
+def check_9agent_guards(
+    agent_cfg: dict | None,
+    pair: str,
+    timeframe: str,
+    regime: str,
+    news_impact: str,
+    bar: dict,
+    candidate: dict | None,
+    equity: float,
+    daily_pnl: float,
+    consecutive_losses: int,
+    now_ts: int,
+) -> tuple[bool, str, dict]:
+    """
+    Evaluasi aturan dari m5_9agent_config.json (Feed, Session, News, HTF, Shield, Kill-Switch).
+    Mengembalikan (ok, reason, meta_audit).
+    """
+    meta = {
+        "agent_config_loaded": bool(agent_cfg),
+        "mode": agent_cfg.get("mode", "paper") if agent_cfg else "legacy",
+        "blocked_by": None,
+        "warnings": [],
+    }
+    if not agent_cfg:
+        return True, "NO_AGENT_CONFIG", meta
+
+    agents = agent_cfg.get("agents", {})
+    ks = agent_cfg.get("kill_switch", {})
+
+    # 1. Feed / Stale Guard
+    feed_cfg = agents.get("1_feed_ingestion", {})
+    max_age = float(ks.get("stale_feed_max_age_sec", feed_cfg.get("max_price_age_sec", 30)))
+    price_age_sec = float(bar.get("price_age_sec", 0.0))
+    if not bar.get("data_is_fresh", True):
+        if ks.get("halt_on_stale_feed", True) or feed_cfg.get("fallback_on_error") == "HALT_STALE_FEED":
+            meta["blocked_by"] = "1_feed_ingestion"
+            return False, "STALE_FEED", meta
+        meta["warnings"].append("STALE_FEED_WARN")
+    if price_age_sec > max_age:
+        meta["blocked_by"] = "1_feed_ingestion"
+        return False, f"STALE_FEED_{price_age_sec:.0f}s", meta
+
+    # 2. Session / Regime Guard
+    sess_cfg = agents.get("2_regime_session", {})
+    if sess_cfg.get("enabled", False) and sess_cfg.get("block_dead_hours", False):
+        pair_key = "BTC" if pair.startswith("BTC") else pair
+        sessions = sess_cfg.get("active_sessions_utc", {}).get(pair_key)
+        if sessions:
+            now_utc = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+            cur_min = now_utc.hour * 60 + now_utc.minute
+            in_session = False
+            for s in sessions:
+                start_m = _parse_hhmm_minutes(s.get("start", "00:00"))
+                end_m = _parse_hhmm_minutes(s.get("end", "23:59"))
+                if start_m <= cur_min <= end_m:
+                    in_session = True
+                    break
+            if not in_session:
+                meta["blocked_by"] = "2_regime_session"
+                return False, f"OUT_OF_SESSION_UTC_{pair_key}", meta
+
+    # 3. News Guard
+    news_cfg = agents.get("3_news_event_guard", {})
+    if news_cfg.get("enabled", False) and news_cfg.get("block_high_impact_only", True):
+        if news_impact in {"HIGH", "MAJOR"}:
+            meta["blocked_by"] = "3_news_event_guard"
+            return False, f"NEWS_BLACKOUT_{news_impact}", meta
+
+    # 5. HTF Alignment Guard (cek ringan dari trend_bias jika tersedia)
+    htf_cfg = agents.get("5_htf_alignment", {})
+    if htf_cfg.get("enabled", False) and htf_cfg.get("reject_counter_trend", False) and candidate:
+        bias = str(bar.get("trend_bias", "")).lower()
+        direction = str(candidate.get("direction", "")).upper()
+        if (direction == "BUY" and bias == "bearish") or (direction == "SELL" and bias == "bullish"):
+            meta["blocked_by"] = "5_htf_alignment"
+            return False, f"HTF_COUNTER_TREND_{bias}", meta
+
+    # 7. Shield & Kill-Switch
+    shield_cfg = agents.get("7_shield_risk", {})
+    if ks.get("enabled", False):
+        max_loss_pct = float(ks.get("max_daily_loss_pct", 3.0))
+        if equity > 0 and daily_pnl < 0:
+            loss_pct = (abs(daily_pnl) / equity) * 100.0
+            if loss_pct >= max_loss_pct:
+                meta["blocked_by"] = "kill_switch"
+                return False, f"DAILY_LOSS_{loss_pct:.2f}pct", meta
+
+        max_streak = int(ks.get("max_consecutive_losses", 3))
+        if consecutive_losses >= max_streak:
+            meta["blocked_by"] = "kill_switch"
+            return False, f"LOSS_STREAK_{consecutive_losses}", meta
+
+    if shield_cfg.get("enabled", False):
+        spread_map = shield_cfg.get("max_spread_pips", {})
+        pair_key = "BTC" if pair.startswith("BTC") else pair
+        max_spread = spread_map.get(pair, spread_map.get(pair_key))
+        if max_spread is not None and float(bar.get("spread_pips", 0.0)) > float(max_spread):
+            meta["blocked_by"] = "7_shield_risk"
+            return False, f"SPREAD_{bar.get('spread_pips')}_GT_{max_spread}", meta
+
+        if candidate is not None:
+            sl_pips = float(candidate.get("sl_pips", STOP_LOSS_PIPS))
+            min_sl = float(shield_cfg.get("min_sl_pips", 15))
+            max_sl = float(shield_cfg.get("max_sl_pips", 80))
+            if sl_pips < min_sl or sl_pips > max_sl:
+                meta["blocked_by"] = "7_shield_risk"
+                return False, f"SL_OUT_OF_RANGE_{sl_pips}", meta
+
+    return True, "APPROVE", meta
+
+
+def append_journal_log(agent_cfg: dict | None, entry: dict) -> None:
+    """9_journal_auditor: catat sinyal lolos/diblokir ke state/agent_journal.jsonl."""
+    journal_cfg = (agent_cfg or {}).get("agents", {}).get("9_journal_auditor", {})
+    if agent_cfg and not journal_cfg.get("enabled", True):
+        return
+    if entry.get("status") == "BLOCKED" and not journal_cfg.get("log_blocked_signals", True):
+        return
+    if entry.get("status") == "APPROVED" and not journal_cfg.get("log_approved_signals", True):
+        return
+
+    log_dir = ROOT_DIR / "state"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "agent_journal.jsonl"
+    try:
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        print(f"[WARN] Gagal tulis agent_journal.jsonl: {exc}")
 
 
 def send_telegram_alert(text: str, chat_ids: list[str], token: str) -> None:
@@ -303,6 +458,7 @@ def build_signal_message(
 
 def main() -> None:
     config = load_config()
+    agent_cfg = load_agent_config()
     detector = RegimeDetector(confirm_bars=3)
     brake = EmergencyBrake(config)
 
@@ -321,6 +477,7 @@ def main() -> None:
         "trend_strength": float(os.getenv("TREND_STRENGTH", "0.65")),
         "spread_pips": float(os.getenv("SPREAD_PIPS", "1.8")),
         "data_is_fresh": bool(snap.get("ok")) or (os.getenv("DATA_IS_FRESH", "true").lower() == "true"),
+        "price_age_sec": float(os.getenv("PRICE_AGE_SEC", "0.0")),
         "trend_bias": os.getenv("TREND_BIAS", "bullish"),
         "liquidity_confirmed": os.getenv("LIQUIDITY_CONFIRMED", "true").lower() == "true",
         "at_snr_sd_edge": os.getenv("AT_SNR_SD_EDGE", "false").lower() == "true",
@@ -335,6 +492,8 @@ def main() -> None:
         feed = snap["data"]
         current_price = float(feed["price"])
         candles = feed.get("candles") or []
+        if "age_sec" in feed:
+            fallback_bar["price_age_sec"] = float(feed["age_sec"])
 
     bar = derive_bar_from_candles(candles, pair, fallback_bar)
     max_spread = config["broker"]["max_spread_pips"].get(pair, 5.0)
@@ -362,6 +521,7 @@ def main() -> None:
     equity = float(os.getenv("ACCOUNT_EQUITY", config["risk_management"]["account_equity_usd"]))
     peak_equity = float(os.getenv("PEAK_EQUITY", str(equity)))
     daily_pnl = float(os.getenv("DAILY_PNL", "0.0"))
+    consecutive_losses = int(os.getenv("CONSECUTIVE_LOSSES", "0"))
     free_margin_pct = float(os.getenv("FREE_MARGIN_PCT", "450.0"))
 
     brake_ok = True
@@ -397,6 +557,23 @@ def main() -> None:
                 free_margin_pct=free_margin_pct,
             )
 
+    agent_ok, agent_reason, agent_meta = check_9agent_guards(
+        agent_cfg=agent_cfg,
+        pair=pair,
+        timeframe=timeframe,
+        regime=regime,
+        news_impact=news_impact,
+        bar=bar,
+        candidate=candidate,
+        equity=equity,
+        daily_pnl=daily_pnl,
+        consecutive_losses=consecutive_losses,
+        now_ts=now_ts,
+    )
+    if brake_ok and not agent_ok:
+        brake_ok = False
+        brake_reason = agent_reason
+
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_ids = [c for c in os.getenv("TELEGRAM_CHAT_IDS", "").split(",") if c.strip()]
 
@@ -406,7 +583,9 @@ def main() -> None:
     if not brake_ok:
         reason = f"BRAKE_BLOCKED_{brake_reason}"
     elif candidate is not None and current_price > 0:
-        cooldown_sec = int(os.getenv("COOLDOWN_SEC", "300" if trade_mode == "scalp" else "900"))
+        dedup_cfg = (agent_cfg or {}).get("agents", {}).get("8_dedup_broadcaster", {})
+        default_cd = int(dedup_cfg.get("dedup_window_minutes", 15)) * 60 if agent_cfg else (300 if trade_mode == "scalp" else 900)
+        cooldown_sec = int(os.getenv("COOLDOWN_SEC", str(default_cd)))
         action, reason = evaluate_signal(
             signal=candidate,
             now_ts=now_ts,
@@ -443,6 +622,7 @@ def main() -> None:
                 "market_ok": bool(snap.get("ok")),
                 "brake_ok": brake_ok,
                 "brake_reason": brake_reason,
+                "agent_meta": agent_meta,
                 "action": action,
                 "reason": reason,
                 "signal": candidate if brake_ok else None,
@@ -450,6 +630,21 @@ def main() -> None:
             f,
             indent=2,
         )
+
+    append_journal_log(
+        agent_cfg,
+        {
+            "ts": now_ts,
+            "pair": pair,
+            "timeframe": timeframe,
+            "regime": regime,
+            "action": action,
+            "reason": reason,
+            "status": "APPROVED" if (brake_ok and action in {"SEND_NEW", "SEND_UPDATE"}) else ("BLOCKED" if not brake_ok else "SKIP"),
+            "agent_meta": agent_meta,
+            "candidate": candidate if brake_ok else None,
+        },
+    )
 
     if action in {"SEND_NEW", "SEND_UPDATE"}:
         chart_sent = False
