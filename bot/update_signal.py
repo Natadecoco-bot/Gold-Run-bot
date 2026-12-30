@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from urllib import parse, request
 
@@ -78,6 +79,54 @@ def send_telegram_alert(text: str, chat_ids: list[str], token: str) -> None:
             print(f"[OK] Sent Telegram alert to {chat_id.strip()}")
         except Exception as exc:
             print(f"[ERR] Failed to send Telegram alert to {chat_id.strip()}: {exc}")
+
+
+def send_telegram_photo(photo_path: Path, caption: str, chat_ids: list[str], token: str) -> bool:
+    if not token or not chat_ids or not photo_path.exists():
+        print("[WARN] Token, chat_ids, atau file chart tidak tersedia. Skip kirim foto.")
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    photo_bytes = photo_path.read_bytes()
+    sent_any = False
+
+    for chat_id in chat_ids:
+        boundary = f"----GoldRunBoundary{uuid.uuid4().hex}"
+        parts = []
+
+        def add_field(name: str, value: str) -> None:
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n".encode("utf-8")
+            )
+
+        add_field("chat_id", chat_id.strip())
+        add_field("caption", caption[:1024])
+        add_field("parse_mode", "HTML")
+
+        header = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="photo"; filename="{photo_path.name}"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+        ).encode("utf-8")
+        body = b"".join(parts) + header + photo_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        req = request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with request.urlopen(req, timeout=25) as resp:
+                resp.read()
+            print(f"[OK] Sent Telegram chart to {chat_id.strip()}")
+            sent_any = True
+        except Exception as exc:
+            print(f"[ERR] Failed to send Telegram chart to {chat_id.strip()}: {exc}")
+
+    return sent_any
 
 
 def derive_bar_from_candles(candles: list[dict], pair: str, fallback_bar: dict) -> dict:
@@ -403,7 +452,27 @@ def main() -> None:
         )
 
     if action in {"SEND_NEW", "SEND_UPDATE"}:
-        send_telegram_alert(msg, chat_ids, token)
+        chart_sent = False
+        if candidate is not None and current_price > 0:
+            try:
+                from bot.chart_generator import render_signal_card
+
+                chart_path = ROOT_DIR / "state" / "signal_card.png"
+                render_signal_card(
+                    out_path=chart_path,
+                    candidate=candidate,
+                    candles=candles,
+                    bar=bar,
+                    current_price=current_price,
+                    action=action,
+                )
+                chart_sent = send_telegram_photo(chart_path, msg, chat_ids, token)
+            except Exception as exc:
+                print(f"[WARN] Gagal render/kirim chart, fallback ke teks: {exc}")
+
+        if not chart_sent:
+            send_telegram_alert(msg, chat_ids, token)
+
         if candidate is not None:
             new_status = "PENDING"
             if action == "SEND_UPDATE":
