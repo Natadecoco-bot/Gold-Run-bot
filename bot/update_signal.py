@@ -78,6 +78,38 @@ def load_agent_config() -> dict | None:
     return None
 
 
+def verify_agent_config_preflight(strict: bool = False) -> Path | None:
+    """
+    Pre-flight check sebelum run: pastikan m5_9agent_config.json ada dan JSON-nya valid.
+    Set STRICT_AGENT_CONFIG=true (atau strict=True) untuk menghentikan skrip jika hilang/rusak.
+    """
+    candidates = [
+        ROOT_DIR / "m5_9agent_config.json",
+        Path(__file__).resolve().parent / "m5_9agent_config.json",
+    ]
+    found = next((p for p in candidates if p.exists()), None)
+    if found is None:
+        msg = f"[ERR] m5_9agent_config.json tidak ditemukan di: {[str(p) for p in candidates]}"
+        if strict:
+            raise FileNotFoundError(msg)
+        print(msg.replace("[ERR]", "[WARN]"))
+        return None
+
+    try:
+        with open(found, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("Root JSON harus berupa object/dict")
+        print(f"[OK] Pre-flight config valid: {found} (mode={data.get('mode', 'paper')})")
+        return found
+    except Exception as exc:
+        msg = f"[ERR] m5_9agent_config.json tidak valid ({found}): {exc}"
+        if strict:
+            raise ValueError(msg) from exc
+        print(msg.replace("[ERR]", "[WARN]"))
+        return None
+
+
 def _parse_hhmm_minutes(val: str) -> int:
     parts = val.strip().split(":")
     return int(parts[0]) * 60 + int(parts[1])
@@ -457,6 +489,9 @@ def build_signal_message(
 
 
 def main() -> None:
+    strict_agent_cfg = os.getenv("STRICT_AGENT_CONFIG", "false").strip().lower() == "true"
+    verify_agent_config_preflight(strict=strict_agent_cfg)
+
     config = load_config()
     agent_cfg = load_agent_config()
     detector = RegimeDetector(confirm_bars=3)
