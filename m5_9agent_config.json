@@ -1,0 +1,94 @@
+{
+  "bot_name": "aurum",
+  "mode": "paper",
+  "active_pairs": ["XAUUSD", "BTC"],
+  "primary_timeframe": "M5",
+  "htf_timeframes": ["M15", "H1", "H4"],
+  "polling_interval_sec": 15,
+  "single_source_of_truth": true,
+  "kill_switch": {
+    "enabled": true,
+    "max_daily_loss_pct": 3.0,
+    "max_consecutive_losses": 3,
+    "cooldown_minutes_after_streak": 60,
+    "halt_on_stale_feed": true,
+    "stale_feed_max_age_sec": 30
+  },
+  "agents": {
+    "1_feed_ingestion": {
+      "enabled": true,
+      "max_price_age_sec": 30,
+      "require_timestamp_sync": true,
+      "fallback_on_error": "HALT_STALE_FEED"
+    },
+    "2_regime_session": {
+      "enabled": true,
+      "allowed_regimes": ["TRENDING", "VOLATILE_BREAKOUT"],
+      "block_dead_hours": true,
+      "active_sessions_utc": {
+        "XAUUSD": [
+          {"name": "London", "start": "07:00", "end": "16:00"},
+          {"name": "NewYork", "start": "12:00", "end": "21:00"}
+        ],
+        "BTC": [
+          {"name": "24_7", "start": "00:00", "end": "23:59"}
+        ]
+      }
+    },
+    "3_news_event_guard": {
+      "enabled": true,
+      "blackout_minutes_before": 15,
+      "blackout_minutes_after": 15,
+      "block_high_impact_only": true,
+      "default_action_on_calendar_error": "ALLOW_WITH_WARNING"
+    },
+    "4_scout_m5": {
+      "enabled": true,
+      "strategies": ["snr_sd", "liquidity", "order_block", "rsi", "atr"],
+      "min_confirmations": 2,
+      "require_sl_tp": true,
+      "default_sl_pips": 40
+    },
+    "5_htf_alignment": {
+      "enabled": true,
+      "check_timeframes": ["M15", "H1"],
+      "mode": "ALIGNED_ONLY",
+      "reject_counter_trend": true
+    },
+    "6_lab_edge_validator": {
+      "enabled": true,
+      "run_mode": "pre_computed",
+      "min_expected_r": 0.15,
+      "include_spread_and_slippage": true,
+      "estimated_slippage_pips": 2.0
+    },
+    "7_shield_risk": {
+      "enabled": true,
+      "max_spread_pips": {
+        "XAUUSD": 3.5,
+        "BTC": 50.0
+      },
+      "min_sl_pips": 15,
+      "max_sl_pips": 80,
+      "max_risk_per_trade_pct": 1.0,
+      "default_lot_size": 0.01,
+      "enforce_daily_loss_limit": true,
+      "enforce_consecutive_loss_cooldown": true
+    },
+    "8_dedup_broadcaster": {
+      "enabled": true,
+      "dedup_window_minutes": 15,
+      "send_telegram_alerts": true,
+      "auto_execute_orders": false,
+      "require_manual_confirmation": true
+    },
+    "9_journal_auditor": {
+      "enabled": true,
+      "log_blocked_signals": true,
+      "log_approved_signals": true,
+      "track_outcomes": ["TP", "SL", "EXPIRED"],
+      "generate_daily_summary": true,
+      "summary_timezone": "Asia/Jakarta"
+    }
+  }
+}
