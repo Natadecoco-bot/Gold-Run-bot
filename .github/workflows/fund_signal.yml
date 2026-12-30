@@ -38,9 +38,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: state/last_signal.json
-          key: gold-run-signal-state-${{ runner.os }}-${{ github.run_id }}
+          key: gold-run-signal-state-v2-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
-            gold-run-signal-state-${{ runner.os }}-
+            gold-run-signal-state-v2-${{ runner.os }}-
 
       - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install PyYAML
