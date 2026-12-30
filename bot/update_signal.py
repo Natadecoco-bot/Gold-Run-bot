@@ -117,6 +117,16 @@ def derive_bar_from_candles(candles: list[dict], pair: str, fallback_bar: dict) 
     return bar
 
 
+def compute_scalp_sl_tp(order_type: str, entry: float, sl_pips: float, rr: float) -> tuple[float, float]:
+    """Hitung SL/TP rapat untuk scalping XAUUSD (1 pip = 0.10)."""
+    pip_size = 0.10
+    sl_dist = sl_pips * pip_size
+    tp_dist = sl_dist * rr
+    if order_type == "BUY_LIMIT":
+        return round(entry - sl_dist, 2), round(entry + tp_dist, 2)
+    return round(entry + sl_dist, 2), round(entry - tp_dist, 2)
+
+
 def build_limit_candidate(
     pair: str,
     timeframe: str,
@@ -130,8 +140,9 @@ def build_limit_candidate(
         return None
 
     is_scalp = trade_mode == "scalp" or signal.get("mode") == "scalp"
-    pullback_offset = float(os.getenv("SCALP_OFFSET", "0.8")) if is_scalp else 1.5
-    rr = float(os.getenv("SCALP_RR", "1.2")) if is_scalp else 2.0
+    pullback_offset = float(os.getenv("SCALP_OFFSET", "0.4")) if is_scalp else 1.5
+    rr = float(os.getenv("SCALP_RR", "1.0")) if is_scalp else 2.0
+    sl_pips = float(os.getenv("SCALP_SL_PIPS", "25")) if is_scalp else float(STOP_LOSS_PIPS)
 
     action = str(signal.get("action", "")).upper()
     if "BUY" in action:
@@ -168,7 +179,12 @@ def build_limit_candidate(
         trigger = "trend_flip"
         reason = f"Potensi perubahan arah tren ({bar['trend_bias']})"
 
-    sl, tp = compute_sl_tp(order_type, entry, rr=rr)
+    if is_scalp and pair.upper() == "XAUUSD":
+        sl, tp = compute_scalp_sl_tp(order_type, entry, sl_pips=sl_pips, rr=rr)
+    else:
+        sl, tp = compute_sl_tp(order_type, entry, rr=rr)
+        sl_pips = float(STOP_LOSS_PIPS)
+
     return {
         "pair": pair,
         "timeframe": timeframe,
@@ -180,6 +196,7 @@ def build_limit_candidate(
         "entry": entry,
         "sl": sl,
         "tp": tp,
+        "sl_pips": int(sl_pips),
         "reason": reason,
         "risk_pct": signal.get("risk_pct", 0.5 if is_scalp else 1.0),
         "trailing_stop": signal.get("trailing_stop", True),
@@ -195,12 +212,14 @@ def build_signal_message(
     action: str = "SKIP",
     reason: str = "NO_SIGNAL",
     current_price: float | None = None,
+    update_ref: dict | None = None,
 ) -> str:
     price_line = f"Harga saat ini: <code>{current_price:.2f}</code>\n" if current_price else ""
 
     if action == "SEND_UPDATE":
-        entry_txt = f" @ <code>{candidate['entry']}</code>" if candidate else ""
-        order_txt = candidate["order_type"] if candidate else "PENDING"
+        ref = update_ref or candidate or {}
+        entry_txt = f" @ <code>{ref['entry']}</code>" if ref.get("entry") else ""
+        order_txt = ref.get("order_type", "PENDING")
         return (
             f"🔄 <b>UPDATE SINYAL [{pair} | {timeframe}]</b>\n"
             f"Status/Alasan: <code>{reason}</code>\n"
@@ -219,12 +238,13 @@ def build_signal_message(
         )
 
     mode_tag = " ⚡SCALP" if candidate.get("mode") == "scalp" else ""
+    sl_pips_label = int(candidate.get("sl_pips", STOP_LOSS_PIPS))
     return (
         f"📌 <b>{candidate['order_type']}{mode_tag} [{pair} | {timeframe}]</b>\n"
         f"Regime: <code>{regime}</code> | Trigger: <code>{candidate['trigger']}</code>\n"
         f"{price_line}"
         f"• Entry: <code>{candidate['entry']}</code>\n"
-        f"• SL ({int(STOP_LOSS_PIPS)} pips): <code>{candidate['sl']}</code>\n"
+        f"• SL ({sl_pips_label} pips): <code>{candidate['sl']}</code>\n"
         f"• TP: <code>{candidate['tp']}</code>\n"
         f"• Risk: <code>{candidate['risk_pct']}%</code> | Trailing: <code>{candidate['trailing_stop']}</code>\n"
         f"• Alasan: {candidate['reason']}\n"
@@ -299,6 +319,7 @@ def main() -> None:
     brake_reason = "NO_SIGNAL"
 
     candidate = None
+    sl_req = float(os.getenv("SCALP_SL_PIPS", str(STOP_LOSS_PIPS))) if trade_mode == "scalp" else float(STOP_LOSS_PIPS)
     if signal is not None and current_price > 0:
         candidate = build_limit_candidate(
             pair,
@@ -314,7 +335,7 @@ def main() -> None:
                 pair=pair,
                 direction=candidate["direction"],
                 entry=candidate["entry"],
-                stop_loss=STOP_LOSS_PIPS,
+                stop_loss=sl_req,
                 lot_size=float(os.getenv("LOT_SIZE", "0.01")),
                 spread_pips=bar["spread_pips"],
                 data_is_fresh=bar["data_is_fresh"],
@@ -336,7 +357,7 @@ def main() -> None:
     if not brake_ok:
         reason = f"BRAKE_BLOCKED_{brake_reason}"
     elif candidate is not None and current_price > 0:
-        cooldown_sec = int(os.getenv("COOLDOWN_SEC", "600" if trade_mode == "scalp" else "900"))
+        cooldown_sec = int(os.getenv("COOLDOWN_SEC", "300" if trade_mode == "scalp" else "900"))
         action, reason = evaluate_signal(
             signal=candidate,
             now_ts=now_ts,
@@ -348,6 +369,7 @@ def main() -> None:
         candidate = prev_state
         action, reason = "SEND_UPDATE", "CANCELLED_MAJOR_NEWS"
 
+    update_ref = prev_state if (action == "SEND_UPDATE" and prev_state) else candidate
     msg = build_signal_message(
         pair=pair,
         timeframe=timeframe,
@@ -357,6 +379,7 @@ def main() -> None:
         action=action,
         reason=reason,
         current_price=current_price if current_price > 0 else None,
+        update_ref=update_ref,
     )
 
     out_path = ROOT_DIR / "last_signal.json"
